@@ -19,9 +19,10 @@ github:
 llm:
   enabled: true
   model: "claude-sonnet-4-6"   # env ANTHROPIC_MODEL 覆盖
-  # Opus 4.x 会用 extended thinking 消耗 output 预算,所以要给足;
-  # sonnet 用 4096 也够。这里 12000 给 opus/sonnet 都留出正文空间。
-  max_tokens: 12000
+  # Opus 4.x 用 extended thinking 会消耗大量 output 预算;
+  # narrative 现在带 sources 数组,结构更长,给足空间避免截断。
+  # 226 条 items 时 opus thinking 可以到 20k+,再加上正文,总量给 32k 保险。
+  max_tokens: 48000
   # LLM 综合失败时是否降级为规则版
   fallback_to_rules: true
 

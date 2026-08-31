@@ -177,15 +177,57 @@ def _section_trend(kw: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+def _render_narrative_key(label: str, value) -> list[str]:
+    """value may be:
+      - list[{text, sources: [{title, url}]}]        (current schema)
+      - list[{point, sources: [{title, url}]}]       (older schema, still ok)
+      - str                                          (legacy blob)
+    Renders each point as one paragraph followed by a numbered source block.
+    """
+    parts: list[str] = [f"### {label}", ""]
+    if isinstance(value, str):
+        parts.append(value)
+        parts.append("")
+        return parts
+    if not isinstance(value, list):
+        parts.append("_(格式异常)_")
+        parts.append("")
+        return parts
+    for pt in value:
+        if not isinstance(pt, dict):
+            continue
+        text = str(pt.get("text") or pt.get("point") or "").strip()
+        if not text:
+            continue
+        parts.append(text)
+        srcs = pt.get("sources") or []
+        if srcs:
+            parts.append("")
+            for i, s in enumerate(srcs, 1):
+                if not isinstance(s, dict):
+                    continue
+                title = str(s.get("title", "")).strip().replace("|", "\\|") or "source"
+                # keep titles short so the ref line stays scannable
+                if len(title) > 70:
+                    title = title[:67] + "…"
+                url = str(s.get("url", "")).strip()
+                if url:
+                    parts.append(f"> [{i}] [{title}]({url})")
+                else:
+                    parts.append(f"> [{i}] {title}")
+        parts.append("")   # blank line between points
+    return parts
+
+
 def _section_synthesis(syn: dict) -> str:
     parts = []
     parts.append("## ⚡ TL;DR (今日要事)\n")
     for i, line in enumerate(syn.get("tldr", []), 1):
-        parts.append(f"{i}. {line}")
+        parts.append(f"{i}. {line}\n")
     parts.append("")
     n = syn.get("narrative", {}) or {}
     if n:
-        parts.append("## 📝 跨源叙事")
+        parts.append("## 📝 跨源叙事\n")
         for key, label in [
             ("research", "研究前沿"),
             ("inference_stack", "推理栈"),
@@ -194,7 +236,7 @@ def _section_synthesis(syn: dict) -> str:
             ("usage", "使用趋势"),
         ]:
             if n.get(key):
-                parts.append(f"**{label}** — {n[key]}\n")
+                parts.extend(_render_narrative_key(label, n[key]))
     gen = syn.get("_generated_by", "")
     if gen:
         parts.append(f"_综合生成: {gen}_")
