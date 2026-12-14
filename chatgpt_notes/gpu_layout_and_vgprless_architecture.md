@@ -1,6 +1,6 @@
 # GPU / AI 加速器 Layout：从 Global Memory 到矩阵计算单元
 
-本文整理此前关于 Blocked Layout、Shared Layout、Dot Operand Layout、MMA Accumulator Layout、Global-to-LDS、LDS-to-VGPR 的讨论，重点分析没有通用 VGPR、以 LDS/SRAM 为主要可寻址存储的硬件如何解决 Layout 问题。
+本文整理并扩充此前关于 Blocked Layout、Shared Layout、Dot Operand Layout、MMA Accumulator Layout、Global-to-LDS、LDS-to-VGPR 的讨论，包括 Lane/VGPR 关系和 Direct-to-LDS 微架构支持，重点分析没有通用 VGPR、以 LDS/SRAM 为主要可寻址存储的硬件如何解决 Layout 问题。
 
 说明：以下小矩阵、4 lane、4 bank 和示意 ISA 均为教学模型，不代表任何特定芯片的真实映射。AMD 指令支持与同步语义需按目标 ISA 核实。
 
@@ -37,6 +37,37 @@ Global Memory
 ```
 
 并非所有算子都经过全部阶段。Layout conversion 可以是纯编译期重命名、lane 内重排、跨 lane shuffle 或 LDS 搬运；跨 wave 通常需要共享存储及同步。
+
+### 1.1 Lane、Wavefront 与 VGPR 的关系
+
+Lane 是逻辑并行执行通道，VGPR 是存储资源，两者不是物理上的必然从属关系。AMD 的一个 Wave64 有 64 个逻辑 lane；一个 ISA 可见的 VGPR 编号包含各 lane 独立的 32-bit 值。可将逻辑存储表示为 VGPR[wave_id][register_id][lane_id]。
+
+| Lane | v0 | v1 | v2 = v0+v1 |
+|---|---:|---:|---:|
+| 0 | 10 | 100 | 110 |
+| 1 | 20 | 200 | 220 |
+| 2 | 30 | 300 | 330 |
+| 3 | 40 | 400 | 440 |
+
+```asm
+v_add_f32 v2, v0, v1
+```
+
+所有活跃 lane 执行相同指令、使用相同寄存器编号，但数据独立。Wave64 一个 VGPR 编号的逻辑容量为 64×4B=256B；四个编号为 1024B。不同 wave 的 v0 也是不同的逻辑数据。物理实现可能采用 banked register file、多个 SIMD 执行周期和动态资源分配，并不意味着有 64 个完全独立的物理寄存器文件或 64 个同时工作的 ALU。
+
+SGPR 则通常在 wave 内共享一个 32-bit 值，用于 uniform 地址、循环变量等。向量指令可以广播标量 operand；普通 VALU 默认读取本 lane 的 VGPR。跨 lane 交换可使用 ds_bpermute_b32（gather）、ds_permute_b32（scatter）、v_readlane_b32（选定 lane 到 SGPR）、v_writelane_b32、DPP 或 LDS 读写；具体支持范围、EXEC mask 行为及代价依 ISA 而定。
+
+```text
+             v0       v1       v2       v3
+Lane 0       a00      a01      a02      a03
+Lane 1       a10      a11      a12      a13
+Lane 2       a20      a21      a22      a23
+Lane 3       a30      a31      a32      a33
+```
+
+对 Blocked Layout，a02 对应 lane0 的逻辑 register slot 2；转换成按列的 Dot Operand Layout 后，对应 lane2 的 slot 0。Triton LinearLayout 的 register 维度是逻辑槽位，不是最终分配的物理 VGPR 编号。
+
+没有 VGPR 仍可以有 SIMD lane、ALU 或 PE：SRAM 经地址生成器与路由网络向各执行通道提供数据。没有 VGPR 也不意味着必须取消 lane，是否采用 wave-based ISA 或 tile-based ISA 是独立设计决策。
 
 ## 2. 用 4×4 FP32 GEMM 理解四种 Layout
 
@@ -168,6 +199,78 @@ s_waitcnt vmcnt(0)
 简化语义：global_addr = buffer_base + v0[lane]；lds_addr = M0 + lane_id * 4。省略了其他偏移、边界、目标架构特有语义。LDS 地址规则受硬件限制，可以调整源地址实现部分重排。较新架构存在更宽的 direct-to-LDS 形式，但具体指令名称、宽度、地址规则和 wait counter 必须核查目标 ISA，不应把某一代 AMD GPU 的特性直接套用到其他硬件。
 
 直接搬运省去中转数据 VGPR 和显式 ds_write，但窄 direct load 未必快于宽 global load + 宽 LDS write。
+
+### 4.3 Direct-to-LDS 需要什么额外硬件支持？
+
+Direct-to-LDS 不是单纯增加指令编码，而是增加或复用一条能够绕过 VGPR 的数据返回路径。可以扩展已有 VMEM Load Unit，而不必增加独立 DMA。
+
+```text
+HBM / Cache -> VMEM request/response unit
+                        |
+                destination selector
+                  /             \\
+         VGPR writeback      LDS return FIFO
+                  |             |
+             DS write       address / bank routing
+                  \\             /
+                  LDS arbitration -> SRAM banks
+```
+
+| 功能 | 设计要求 |
+|---|---|
+| ISA Decode | 识别 LDS 目的地、宽度、地址模式 |
+| Destination Address Generator | 保存发射时的 LDS base、wave/workgroup 上下文、lane 与字节偏移 |
+| Response Routing | 根据请求 tag 将数据送至 VGPR 或 LDS，正确处理分片、合并请求和乱序返回 |
+| Return Buffer / FIFO | 缓冲尚不能写入 LDS 的数据，提供 credit/backpressure，避免响应通路阻塞 |
+| Bank Routing / Arbitration | 与普通 DS read/write、其他 wave、矩阵读取协调端口与 bank 冲突 |
+| Completion Tracking | scoreboard / wait counter / token 跟踪数据真正写入 LDS 并可见的时刻 |
+| Lifetime / Protection | 确保 workgroup 的 LDS allocation 在 outstanding 请求结束前不被回收；处理越界、mask 和异常 |
+
+概念性的请求元数据可以包含 global address、request ID、wave/workgroup ID、active mask、destination type、VGPR ID 或 LDS base、load width、lane/beat mapping。真实实现可以把这些字段存于 outstanding request table，而非全部随每个响应传输。M0 等源寄存器若后续被修改，必须仍能恢复发射时的目的地址语义。
+
+**地址生成的简化设计：**
+
+```cpp
+global_addr = global_base + voffset[lane];
+lds_addr = lds_base + lane * bytes_per_lane;
+```
+
+上式仅是固定连续目的地址模式的概念模型；真实 ISA 可能另有 offset、边界与 lane 分组规则。32-bit 模式每 lane 4B，128-bit 模式每 lane 16B。Wave64 下分别为 256B、1024B。传统 CDNA2/CDNA3 常见 direct-to-LDS 路径为 dword，CDNA4 增加更宽形式；具体 opcode 及地址规则请以目标 ISA 为准。
+
+**宽度不等于物理总线宽度。** 假设 32 个 bank，每 bank 每周期可写 4B，则理想总写带宽 128B/cycle：
+
+| 每 lane load | Wave64 数据量 | 最少 LDS 写周期 |
+|---|---:|---:|
+| 32 bit | 256B | 2 |
+| 64 bit | 512B | 4 |
+| 128 bit | 1024B | 8 |
+
+若 64 bank、每 bank 同样 4B/cycle，128-bit wave 最少 4 cycles。均不计仲裁、冲突、cache/HBM 延迟与其他访问；不是实测吞吐。宽指令可以由多个内部 beat 完成，不必把硬件通路扩大四倍。实际面积成本取决于已有数据通路、FIFO 深度、端口与时序约束。
+
+### 4.4 Direct-to-LDS 与可编程 Swizzle
+
+固定 destination mapping 限制了 Global Load 连续性与 Shared Layout 的独立选择。若支持可编程目的地址，假设 Wave64、每 lane 16B、8×8 个向量块：
+
+```cpp
+row = lane / 8;
+col = lane % 8;
+phase = (row / perPhase) % maxPhase;
+lds_addr = base + (row * 8 + (col ^ phase)) * 16;
+```
+
+需要约束 phase 范围以保证地址合法。XOR 地址逻辑本身不一定昂贵，但数据 bank routing、冲突与端口竞争可能昂贵。固定 stride、规则 XOR、完整 transpose、任意 scatter 的灵活性依次增加，硬件代价通常也增加；不能假定 swizzle 自动保证宽读写无冲突。
+
+### 4.5 与 NVIDIA TMA 对比
+
+| 特性 | 传统 per-lane Direct-to-LDS | Tensor Memory Accelerator |
+|---|---|---|
+| 粒度 | lane/wave | tensor tile |
+| 源地址 | lane 提供偏移 | tensor descriptor / coordinates |
+| 目标布局 | 受 ISA 规定限制 | 支持规定的多维布局与 swizzle |
+| 数据中转 VGPR | 不需要 | 不需要 |
+| 完成同步 | ISA 定义的 wait/同步 | 异步 barrier 等机制 |
+
+可将设计能力分为三层（概念分类）：VGPR bypass → programmable layout copy → tile-based tensor DMA。NVIDIA Hopper TMA 是第三类的实例，支持多维 tensor 搬运、规定的 shared-memory swizzle 和异步完成机制。对于没有通用 VGPR 的新设计，如果主要工作负载是规则 tensor tile，优先考虑 tile DMA；若保留 lane-based SIMD 和不规则 gather，则仍可能需要 per-lane 搬运模式。
 
 ## 5. LDS → VGPR
 
@@ -391,11 +494,101 @@ Compute     -           tile0       tile1
 优点：减少通用 register file 面积、端口功耗和显式搬运指令；规则 GEMM 数据流更容易专用化。
 风险：不规则 gather/scatter、elementwise fusion、softmax、reduction、量化与动态控制可能更难。若所有临时值均写回共享 SRAM，可能造成大量额外读写。因此更合理的设计往往是没有大型通用 per-lane VGPR，但保留 PE 局部累加器、operand buffer、向量计算局部存储及可编程 DMA。
 
+### 6.12 Systolic Array 的 skew：为什么必须错开注入时间？
+
+前面的广播阵列模型假设每轮 K 的所有 PE 同时收到对应操作数。真实的二维 nearest-neighbor output-stationary systolic array 则令 A 从左向右逐 PE 传递，B 从上向下逐 PE 传递，每跳一周期。若所有行列在同一周期注入相同 k，PE(m,n) 的 A 到达时间为 k+n，B 为 k+m，除 m=n 外通常无法对齐。
+
+因此边界需要 skew：
+- A[m,k] 在左侧第 m 行的注入时间 t_A=k+m。
+- B[k,n] 在顶部第 n 列的注入时间 t_B=k+n。
+- 二者在 PE(m,n) 的共同到达时间为 k+m+n。
+
+4×4、K=4 的边界注入时序（- 表示无有效数据）：
+
+| Cycle | A row0 | A row1 | A row2 | A row3 | B col0 | B col1 | B col2 | B col3 |
+|---:|---|---|---|---|---|---|---|---|
+| 0 | a00 | - | - | - | b00 | - | - | - |
+| 1 | a01 | a10 | - | - | b10 | b01 | - | - |
+| 2 | a02 | a11 | a20 | - | b20 | b11 | b02 | - |
+| 3 | a03 | a12 | a21 | a30 | b30 | b21 | b12 | b03 |
+| 4 | - | a13 | a22 | a31 | - | b31 | b22 | b13 |
+| 5 | - | - | a23 | a32 | - | - | b32 | b23 |
+| 6 | - | - | - | a33 | - | - | - | b33 |
+
+例如 PE(1,2) 计算 k=0：a10 在 cycle1 注入，向右两跳；b02 在 cycle2 注入，向下一跳；二者都在 cycle3 到达。PE(3,3) 的最后一项 k=3 在 cycle9 到达。忽略额外流水延迟，从 cycle0 到 cycle9 共 10 个计算时隙，即 K+M+N-2；输出 drain、累加器延迟与下一 tile 调度需另计。
+
+关键细节：skew 是时间调度，不等同于 SRAM transpose。可从 SRAM 同步读取每个 k 的完整向量，再经边界 FIFO 实现每行/列的延迟；也可让地址生成器直接按 skew 读取。后者会在同一周期请求不同 k，因此此前针对固定 k 的 bank-conflict 分析必须重新验证。Column-major A 的 bank=m 与 Row-major B 的 bank=n 在本例中仍可支持每行/列一条请求；XOR swizzle 在混合 k 时不保证无冲突，例如 t=1 的 a01 和 a10 均落在 bank1。应当联合设计 layout、prefetch FIFO 与 schedule。
+
+### 6.13 推荐的无 VGPR 硬件与编译器接口
+
+```text
+HBM / Global Memory
+    |
+Programmable Tile DMA (shape/stride/burst/outstanding requests)
+    |
+Return FIFO -> Layout Transform (transpose/swizzle/padding)
+    |
+Banked SRAM <-> Arbitration / Address Generation
+    |
+Operand Routing (gather/permute/broadcast/skew FIFO)
+    +-------------------+
+Matrix Engine       Vector Engine (softmax/norm/reduce)
+    +-------------------+
+Local Accumulator / Intermediate Buffer -> SRAM -> DMA Store
+```
+
+概念 ISA tensor_load_async(global_base, lds_base, tensor_shape, tile_shape, global_stride, lds_layout, swizzle_mode) 可以让编译器显式描述 tile，而不必管理每个 lane 的中转寄存器。优先保证宽搬运、二维地址生成、异步请求与细粒度 completion、规则 swizzle、矩阵直接读 SRAM 和 double buffering。编译器应区分空间 layout、时间 schedule、buffer lifetime 和依赖；用 microbenchmark 检验 DMA 与 MMAC 并行时的实际 SRAM 带宽，而不是只测孤立峰值。
+
 ## 7. 现实架构参考
 
-- NVIDIA Hopper WGMMA：支持 shared-memory descriptor 作为矩阵 operand，部分形式 A 可以来自寄存器；仍有通用寄存器和寄存器 accumulator。说明矩阵输入可以绕过显式 VGPR fragment 搬运，不意味着整个 GPU 没有寄存器。
-- Berkeley Gemmini：DMA、banked scratchpad、transposer、systolic array 和 accumulator SRAM，是研究 scratchpad-centric 加速器的重要参考。
-- AMD CDNA4：专用 LDS transpose read 与宽 direct-to-LDS 路径，体现搬运、布局变换逐步硬件化的趋势。具体 ISA 需核对文档。
+### 7.1 NVIDIA Hopper：WGMMA
+
+Hopper 的 wgmma.mma_async 是 warpgroup 级异步矩阵乘加指令，一个 warpgroup 包含四个 warp（128 threads）。它支持 A/B 均来自 shared memory 的形式，也支持某些 A 来自寄存器、B 来自 shared memory 的形式。输出 accumulator 仍然是线程寄存器 fragment。它没有取消整个 GPU 的寄存器文件，但取消了 shared-memory operand 路径中显式的 per-thread A/B fragment load。
+
+```text
+传统 MMA: HBM -> Shared -> Registers -> MMA -> Registers
+WGMMA SS: HBM -> Shared (A/B descriptors) -> WGMMA -> Registers
+Hopper TMA + WGMMA: HBM -> TMA -> Swizzled Shared -> WGMMA
+```
+
+Shared memory matrix descriptor 包含编码后的起始地址、leading dimension byte offset、stride dimension byte offset 以及 swizzle/layout 相关字段；具体对齐、位域和支持模式请查 PTX ISA。矩阵 shape、类型及其他控制参数由具体指令形式规定，并非全由 descriptor 给出。硬件根据 descriptor 获取 operand 并完成内部供给。编译器仍需遵守 shared layout 与指令的匹配约束，并维护生产者/消费者同步。
+
+典型逻辑流程：
+1. TMA 或其他搬运指令把 A/B tile 写入 shared memory。
+2. 等待搬运完成，并满足相关 memory proxy ordering 要求。
+3. 构造 A/B shared descriptors，按 PTX 规则执行 wgmma.fence（与寄存器访问排序有关）。
+4. 发射 wgmma.mma_async，使用 wgmma.commit_group 和 wgmma.wait_group 管理异步计算。
+5. 等待相关计算完成后使用 accumulator 或复用对应 shared buffer。
+
+这是机制说明，不是可直接运行的完整 PTX 同步序列。TMA 完成同步、proxy fence 和 WGMMA group 同步分别解决不同依赖，不能互相替代。启示是将 operand layout 约束从 per-lane register fragment 转向 descriptor 可表达的 SRAM tile，并在硬件中完成 operand delivery。
+
+### 7.2 Berkeley Gemmini
+
+Gemmini 是开源的 RISC-V RoCC 矩阵加速器生成器，采用 scratchpad-centric 设计，典型组件包括 DMA、banked scratchpad SRAM、独立 accumulator SRAM、systolic array 和 transposer。支持可配置的 output-stationary / weight-stationary dataflow（取决于实例配置）。
+
+```text
+Host / RISC-V command
+         |
+Main Memory <-> DMA <-> Banked Scratchpad
+                             |
+                        Transposer / Input buffers
+                             |
+                        Systolic Array
+                             |
+                        Accumulator SRAM
+                             |
+                         DMA / Store
+```
+
+Gemmini 的典型软件指令接口包括 mvin（主存到本地存储）、mvout（本地存储到主存）、preload 和 compute 类指令，以及配置 load/store/execute 的指令。具体接口与 dataflow、生成器版本有关。
+
+Scratchpad 通常保存较低精度输入，accumulator SRAM 保存较宽的累加结果（例如常见 int8 输入、int32 accumulator 配置）。其 SRAM 行宽、bank 数量、容量、矩阵阵列尺寸均可配置。Transposer 用于满足阵列入口数据组织要求；输入缓冲与延迟结构用于适配 systolic 注入时序。它不依赖 GPU 式 per-lane VGPR，但并非没有任何内部寄存器。
+
+研究时建议沿源码追踪 DMA / load controller、scratchpad/accumulator、execute controller、mesh 与 transposer，以及软件 tiling API。重点验证 SRAM 每周期可供给的行宽、读写端口、DMA 与 compute 是否能并行，以及不同 dataflow 的数据复用和转置需求。
+
+### 7.3 AMD CDNA4
+
+宽 direct-to-LDS 和专用 LDS transpose read 体现搬运及布局变换逐渐硬件化的趋势。但具体 opcode、bank 规则、地址映射、同步与硬件峰值必须根据相应 ISA 和架构文档核实，不直接套用到其他目标。
 
 参考入口（本文未对特定芯片执行实验验证）：
 - https://github.com/triton-lang/triton
