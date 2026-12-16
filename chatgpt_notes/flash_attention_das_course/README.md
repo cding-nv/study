@@ -7,7 +7,7 @@
 | 顺序 | 主题 | 预期成果 | 进度 |
 | --- | --- | --- | --- |
 | 01 | 分块 attention、online softmax | 推导 m/l/u，运行参考实现，对照源码 | [讲义](01-online-softmax.md) |
-| 02 | BF16 D128 前向调用链 | Python → C++ → dispatch → kernel | 待学习 |
+| 02 | BF16 D128 前向调用链 | Python → C++ → dispatch → kernel | [讲义](02-bf16-d128-forward-path.md) |
 | 03 | Tile、wave、寄存器与 LDS | 手算线程分工和片上资源用量 | 待学习 |
 | 04 | DCU 矩阵指令与数据布局 | 理解 lane 映射、padding、swizzle | 待学习 |
 | 05 | 访存与流水线 | 画出 QK/PV 预取、双缓冲和等待时间线 | 待学习 |
